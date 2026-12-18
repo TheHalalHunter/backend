@@ -1,117 +1,51 @@
-# Content moderation and abuse reporting
+# Report and Appeal Moderation
 
-Anything a user can write in Dorisio — a tip message, a profile, a creator — can
-be reported, triaged automatically, reviewed by a moderator, resolved with a
-recorded decision, and appealed once. Every step lands in an append-only audit
-trail, so "why was this taken down?" always has an answer.
+Implements the moderation workflow for the `Report`, `ReportAppeal` and
+`ModerationAction` models (`prisma/schema.prisma`). Routes live in
+`src/routes/moderation.ts`.
 
-## The lifecycle
+## Caller identity
 
-```
-reported ──claim──▶ investigating ──resolve──▶ resolved
-    │                     │                       │
-    └─────────────────────┴──dismiss──────────▶ dismissed
-                                                  │
-                                       appeal ────┘ (once, by the author)
-```
+There is no authentication plugin yet. The caller is taken from `request.user.id`
+when an auth layer sets it, otherwise from the **`x-user-id`** header (see
+`src/utils/actor.ts`). The header must be set by a trusted gateway and stripped
+from public traffic. The caller's role is always loaded from the `User` row, so
+admin rights cannot be claimed through the request.
 
-`reported → investigating → resolved` is the workflow from the issue; `dismissed`
-covers duplicates and withdrawn reports. Transitions are declared in
-`REPORT_TRANSITIONS` and enforced in the service, so an invalid step is a `409`
-rather than a silent state change.
+## Report lifecycle
 
-## Report targets and types
-
-A report points at a typed target, not just a user id:
-
-| `targetType` | Target | Who can appeal |
+| From | Action | To (`status` / `decision`) |
 | --- | --- | --- |
-| `tip` | A tip message (the `Tip` row) | The tip's sender |
-| `user` | A user account | That user |
-| `creator` | A creator profile | The user behind the profile |
+| `reported` | admin claims it (`review`) | `investigating` / `none` |
+| `reported` or `investigating` | admin approves (`resolve`, `approve`) | `resolved` / `approved` |
+| `reported` or `investigating` | admin rejects (`resolve`, `reject`) | `dismissed` / `denied` |
+| `resolved` or `dismissed` | appeal accepted | `investigating` / `none` (re-opened) |
 
-`reportType` is one of `spam`, `harassment`, `inappropriate`, `fraud`,
-`copyright`. The type sets the priority floor: `fraud` is `urgent`, `harassment`
-`high`, `inappropriate`/`copyright` `normal` and `spam` `low` — a harassment
-report is never queued behind spam because the message happened to look ordinary.
+The issue's "submitted → reviewed → resolved" maps to
+`reported → investigating → resolved | dismissed`.
 
-## Automatic triage
+## Appeal lifecycle
 
-`spam-filter.ts` scores the reason and details with additive rules (bait phrases,
-link counts, contact details, shouting, repeated characters, one-word repetition)
-and explains itself in `reasons`, which is what a moderator sees:
+`pending` → `accepted` | `rejected`. Only the reporter can appeal, only once per
+report, and only after the report is closed.
 
-| Score | Effect |
-| --- | --- |
-| `< 40` | Stays `reported` at its type's priority. |
-| `>= 40` | Moves to `investigating` at `high`. |
-| `>= 80` | Same, and the content is **hidden** while it is reviewed. |
+## Endpoints
 
-The hiding rule does not apply to `copyright` reports: a takedown notice
-legitimately quotes the material it complains about, so its wording must not
-hide anything on its own. The score, the signals and the fact that the content
-was hidden automatically are all stored on the report and written to the audit
-trail with actor `system`.
+| Method & path | Who | Notes |
+| --- | --- | --- |
+| `GET /api/v1/moderation/reports` | admin | Open reports, ordered by `priorityRank` desc, then `createdAt` asc. Query: `status` (`reported`, `investigating`), `page`, `pageSize` (max 100). |
+| `POST /api/v1/moderation/reports/:id/review` | admin | Claim a `reported` report; sets `assignedTo`. 409 if it is not `reported`. |
+| `POST /api/v1/moderation/reports/:id/resolve` | admin | Body `{ decision: "approve" \| "reject", resolution?: string }`. 409 if already closed. |
+| `POST /api/v1/reports/:id/appeals` | reporter | Body `{ message: string }` (1–2000 chars). 403 for non-reporters, 409 if the report is open or already appealed. |
+| `GET /api/v1/moderation/appeals` | admin | Query: `status` (`pending` default, `accepted`, `rejected`), `page`, `pageSize`. |
+| `POST /api/v1/moderation/appeals/:id/resolve` | admin | Body `{ decision: "accept" \| "reject", notes?: string }`. Accepting re-opens the report. 409 if already decided. |
 
-There is no way to re-report the same content for the same reason while a report
-is open: the service checks first and answers `409`, and a partial unique index
-on `(reporterId, targetType, targetId, reportType)` for open reports makes it
-airtight under concurrency.
-
-## Hiding content
-
-`Tip.moderationState` is `visible` (default), `hidden` or `removed`:
-
-* **Lists never serve hidden or removed tips.** `PaymentService` filters every
-  tip list (offset, cursor, and both GraphQL connections) on `visible`.
-* **A direct lookup by id 404s for removed content** — it is gone — while a
-  hidden tip stays readable so its sender and creator can still see what they
-  wrote while the report is open.
+Responses use the standard `{ success, data | error, timestamp }` envelope.
+Status changes use conditional updates inside a transaction, so two moderators
+acting on the same report or appeal cannot both succeed: the second gets 409.
 
 ## Audit trail
 
-`ModerationAction` is append-only: `report.created`, `report.auto_triaged`,
-`report.claimed`, `report.resolved`, `report.dismissed`, `content.hidden`,
-`content.restored`, `content.removed`, `appeal.filed`, `appeal.resolved`. Each
-row records the actor (`system` for automatic actions), the reason and a small
-metadata object. Reading the trail for a target:
-
-```
-GET /api/v1/admin/moderation/audit?targetType=tip&targetId=<id>
-```
-
-## Notifications
-
-When a report is resolved, the reporter is told the outcome through the existing
-`email-notifications` queue (`template: notification`, `eventType:
-report.resolved`), so the notification preference matrix applies to it like any
-other event. A notification that cannot be queued is logged and the decision
-still stands — the queue is not the record of the decision, the report row is.
-
-## API
-
-| Method | Path | Who | Purpose |
-| --- | --- | --- | --- |
-| `POST` | `/api/v1/moderation/reports` | any user | File a report (returns the triage result) |
-| `GET` | `/api/v1/moderation/reports/mine` | any user | Reports I filed |
-| `POST` | `/api/v1/moderation/reports/:reportId/appeal` | content author | Appeal a resolved decision |
-| `GET` | `/api/v1/admin/moderation/queue` | admin | Triage queue (filters, paging, counts) |
-| `GET` | `/api/v1/admin/moderation/reports/:reportId` | admin | One report + audit trail + appeals |
-| `POST` | `/api/v1/admin/moderation/reports/:reportId/claim` | admin | Pick it up (optionally re-prioritise) |
-| `POST` | `/api/v1/admin/moderation/reports/:reportId/resolve` | admin | Close with `approved`/`denied` + action |
-| `POST` | `/api/v1/admin/moderation/reports/:reportId/dismiss` | admin | Close as no-action |
-| `POST` | `/api/v1/admin/moderation/content` | admin | Hide / restore / remove a target |
-| `GET` | `/api/v1/admin/moderation/appeals` | admin | Appeal queue (`?status=pending`) |
-| `POST` | `/api/v1/admin/moderation/appeals/:appealId/review` | admin | Accept or reject an appeal |
-| `GET` | `/api/v1/admin/moderation/audit` | admin | Audit trail + content state for a target |
-
-The queue is ordered by urgency and then oldest first, and reports the counts for
-every status over the whole queue rather than just the current page. Claiming a
-report assigns it to that moderator so two people do not review the same one.
-
-## Appeals
-
-One appeal per report, filed by the author of the reported content, and only once
-the report is resolved. Accepting an appeal restores the content and records the
-reversal; rejecting it leaves the decision in place. Either way the original
-decision stays visible in the audit trail.
+Every transition writes a `ModerationAction` row: `report.claimed`,
+`report.resolved`, `report.dismissed`, `appeal.filed` or `appeal.resolved`, with
+the actor, reason and previous state in `metadata`.
